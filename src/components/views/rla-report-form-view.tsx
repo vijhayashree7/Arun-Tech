@@ -1,0 +1,1112 @@
+"use client";
+
+// ─── RLA report form view ───
+// Fifth main category (Remaining Life Assessment). Independent editor for
+// the RLA FIRST PAGE: Step-1 creation (client / report number / location)
+// and then the first-page editor — main image manager, three-column
+// sign-off, save, and PDF export. The report information table is
+// deliberately NOT part of the RLA first page.
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Download,
+  ImagePlus,
+  Loader2,
+  Minus,
+  PenTool,
+  Plus,
+  RefreshCcw,
+  Save,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Badge } from "@/components/ui/badge";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useAppStore } from "@/lib/store";
+import { apiFetch } from "@/lib/api-client";
+import { toast } from "sonner";
+import { RichTextArea, RichTextDisplay, parseRich, richPlainOf } from "@/components/rich-text";
+import {
+  defaultDrawing,
+  defaultRlaFormState,
+  RLA_CALC_KEYS,
+  RLA_CALC_LABELS,
+  RLA_SECTION_TITLES,
+  RLA_WIZARD_FIXED_PAGES,
+  renumberRlaDrawings,
+  type RlaCalcKey,
+  type RlaDrawing,
+  type RlaFormState,
+  type RlaSignatory,
+  type RlaUploadKind,
+} from "@/lib/rla-form";
+
+interface RlaReportRecord {
+  id: string;
+  reportNumber: string;
+  reportType: string;
+  clientId: string;
+  location?: string | null;
+  status: string;
+  revisionNumber: number;
+  inspectionDate: string;
+  inspectorName: string;
+  formState: string | null;
+  reviewComments?: string | null;
+  client?: { id: string; name: string };
+}
+
+interface ClientItem { id: string; name: string }
+
+const SIGNATORY_KEYS = ["inspectedBy", "reviewedBy", "approvedBy"] as const;
+const SIGNATORY_LABELS: Record<(typeof SIGNATORY_KEYS)[number], string> = {
+  inspectedBy: "Inspected By",
+  reviewedBy: "Reviewed By",
+  approvedBy: "Approved By",
+};
+const SIGNATORY_KINDS: Record<(typeof SIGNATORY_KEYS)[number], RlaUploadKind> = {
+  inspectedBy: "sig-inspected",
+  reviewedBy: "sig-reviewed",
+  approvedBy: "sig-approved",
+};
+
+function parseFormState(raw: string | null): RlaFormState {
+  if (!raw) return defaultRlaFormState();
+  try {
+    const parsed = JSON.parse(raw) as Partial<RlaFormState>;
+    const base = defaultRlaFormState();
+    // Sections merge with the defaults so older reports (saved before the
+    // page sections existed) load with every section enabled and empty.
+    const calcParsed = parsed.remanentLifeCalculation;
+    const drawings: RlaDrawing[] = Array.isArray(parsed.drawings)
+      ? parsed.drawings.slice(0, 50).map((d, i) => {
+          const raw = (d ?? {}) as Partial<RlaDrawing>;
+          return {
+            id: typeof raw.id === "string" && raw.id ? raw.id.slice(0, 64) : `d${i}`,
+            heading: typeof raw.heading === "string" ? raw.heading.slice(0, 200) : "",
+            caption: typeof raw.caption === "string" ? raw.caption.slice(0, 1000) : "",
+            imagePath: typeof raw.imagePath === "string" && raw.imagePath.includes("/") ? raw.imagePath : null,
+            enabled: raw.enabled !== false,
+          };
+        })
+      : [defaultDrawing("d1")];
+    return {
+      mainImagePath: parsed.mainImagePath ?? base.mainImagePath,
+      inspectedBy: { ...base.inspectedBy, ...(parsed.inspectedBy ?? {}) },
+      reviewedBy: { ...base.reviewedBy, ...(parsed.reviewedBy ?? {}) },
+      approvedBy: { ...base.approvedBy, ...(parsed.approvedBy ?? {}) },
+      result: {
+        enabled: parsed.result?.enabled !== false,
+        value: typeof parsed.result?.value === "string" ? parsed.result.value : "",
+      },
+      observationSummary: {
+        enabled: parsed.observationSummary?.enabled !== false,
+        value: typeof parsed.observationSummary?.value === "string" ? parsed.observationSummary.value : "",
+      },
+      remanentLifeSummary: {
+        enabled: parsed.remanentLifeSummary?.enabled !== false,
+      },
+      remanentLifeCalculation: {
+        enabled: calcParsed?.enabled !== false,
+        subs: Object.fromEntries(
+          RLA_CALC_KEYS.map((k) => [k, { enabled: calcParsed?.subs?.[k]?.enabled !== false }]),
+        ) as Record<RlaCalcKey, { enabled: boolean }>,
+      },
+      drawings: renumberRlaDrawings(drawings),
+    };
+  } catch {
+    return defaultRlaFormState();
+  }
+}
+
+/** Small − control beside every optional RLA section heading. Removing a
+    section only clears its `enabled` flag — entered data is preserved and
+    the section can be restored from the "Removed sections" panel. Excluded
+    sections never appear in the exported PDF. */
+function RemoveSectionButton({ onClick, label }: { onClick: () => void; label: string }) {
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      className="h-7 w-7 shrink-0 p-0 text-zinc-400 hover:bg-red-50 hover:text-red-600"
+      title={`Remove "${label}" from the report — its content is kept and can be restored`}
+      aria-label={`Remove section ${label}`}
+      onClick={onClick}
+    >
+      <Minus className="h-4 w-4" />
+    </Button>
+  );
+}
+
+export function RlaReportFormView() {
+  const { selectedRlaReportId, openRlaReport, setView, goToMyDashboard, refresh } = useAppStore();
+  const [report, setReport] = useState<RlaReportRecord | null>(null);
+  const [state, setState] = useState<RlaFormState>(defaultRlaFormState());
+  const [clients, setClients] = useState<ClientItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [imgBust, setImgBust] = useState(0);
+  // ── Wizard navigation — page-by-page editing, the same workflow as the
+  // Piping / Vessel / Tank forms: one page visible at a time, circular
+  // progress indicator on top, Previous / Save & Next at the bottom. Pages
+  // 1-4 are fixed; page 5 onwards is one page per drawing.
+  const [step, setStep] = useState(1);
+  const [drawingBusy, setDrawingBusy] = useState<string | null>(null);
+
+  // Step-1 (new report) fields
+  const [newClientId, setNewClientId] = useState("");
+  const [newReportNumber, setNewReportNumber] = useState("");
+  const [newLocation, setNewLocation] = useState("");
+  const [newInspectorName, setNewInspectorName] = useState("");
+  const [creating, setCreating] = useState(false);
+
+  const mainFileRef = useRef<HTMLInputElement | null>(null);
+  const sigFileRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  const loadReport = useCallback(async (id: string) => {
+    setLoading(true);
+    setError("");
+    try {
+      const rec = await apiFetch<RlaReportRecord>(`/api/rla/${id}`);
+      setReport(rec);
+      setState(parseFormState(rec.formState));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load the RLA report.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void apiFetch<{ items: ClientItem[] }>("/api/clients")
+      .then((r) => setClients(r.items))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (selectedRlaReportId) void loadReport(selectedRlaReportId);
+  }, [selectedRlaReportId, loadReport]);
+
+  async function createReport() {
+    setError("");
+    if (!newClientId || !newReportNumber.trim() || !newLocation.trim()) {
+      setError("Client, report number and location are required.");
+      return;
+    }
+    setCreating(true);
+    try {
+      const created = await apiFetch<RlaReportRecord>("/api/rla", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reportType: "RLA_FIRST_PAGE",
+          clientId: newClientId,
+          reportNumber: newReportNumber.trim(),
+          location: newLocation.trim(),
+          inspectorName: newInspectorName.trim(),
+        }),
+      });
+      toast.success(`RLA report ${created.reportNumber} created`);
+      setNewClientId(""); setNewReportNumber(""); setNewLocation("");
+      refresh();
+      await loadReport(created.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create the RLA report.");
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  function patchSignatory(key: (typeof SIGNATORY_KEYS)[number], patch: Partial<RlaSignatory>) {
+    setState((s) => ({ ...s, [key]: { ...s[key], ...patch } }));
+  }
+
+  async function uploadImage(kind: RlaUploadKind, file: File) {
+    if (!report) return;
+    setUploading(kind);
+    setError("");
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("kind", kind);
+      const res = await apiFetch<{ ok: boolean; formState: string }>(
+        `/api/rla/${report.id}/upload`,
+        { method: "POST", body: form },
+      );
+      setState(parseFormState(res.formState));
+      setImgBust((b) => b + 1);
+      toast.success(kind === "main" ? "Main image uploaded" : "Signature uploaded");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Upload failed.");
+    } finally {
+      setUploading(null);
+    }
+  }
+
+  async function removeImage(kind: RlaUploadKind) {
+    if (!report) return;
+    setUploading(kind);
+    setError("");
+    try {
+      const res = await apiFetch<{ ok: boolean; formState: string }>(
+        `/api/rla/${report.id}/upload?kind=${kind}`,
+        { method: "DELETE" },
+      );
+      setState(parseFormState(res.formState));
+      setImgBust((b) => b + 1);
+      toast.success("Image removed");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove the image.");
+    } finally {
+      setUploading(null);
+    }
+  }
+
+  async function saveAll(thenPreview = false, override?: RlaFormState): Promise<boolean> {
+    if (!report) return false;
+    setSaving(true);
+    setError("");
+    try {
+      const updated = await apiFetch<RlaReportRecord>(`/api/rla/${report.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          inspectorName: report.inspectorName,
+          location: report.location ?? "",
+          // override lets same-tick state changes (e.g. addDrawing) persist
+          // the NEW array instead of the render-time closure snapshot.
+          formState: override ?? state,
+        }),
+      });
+      // The PUT response does not include the client relation — keep the
+      // loaded one so the header keeps showing the client name after a save.
+      setReport({ ...updated, client: report.client ?? updated.client });
+      setState(parseFormState(updated.formState));
+      refresh();
+      toast.success("RLA report saved");
+      if (thenPreview) openRlaReport(report.id);
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save the RLA report.");
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  // ── Wizard navigation — Save & Next persists the CURRENT page's data
+  // before moving forward; Previous saves before going back. Nothing is
+  // lost when navigating, refreshing or reopening the draft because every
+  // move round-trips through the server.
+  async function proceedToNext() {
+    if (step >= lastStep) return;
+    const ok = await saveAll();
+    if (!ok) return; // stay on the page when the save failed
+    setStep(step + 1);
+    if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function goPrevious() {
+    if (step <= 1) return;
+    void saveAll(); // persist before navigating back
+    setStep(step - 1);
+    if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // ── Drawing pages (5 onwards) — handlers are keyed by the drawing's
+  // stable id, so removing/renumbering never re-points an edit at the
+  // wrong entry. ──
+  function updateDrawing(id: string, patch: Partial<RlaDrawing>) {
+    setState((s) => ({
+      ...s,
+      drawings: s.drawings.map((d) => (d.id === id ? { ...d, ...patch } : d)),
+    }));
+  }
+
+  async function addDrawing() {
+    if (!report || !editable) return;
+    const seq = state.drawings.length + 1;
+    const entry: RlaDrawing = {
+      id: `d${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`,
+      heading: `Drawing ${seq}`,
+      caption: "",
+      imagePath: null,
+      enabled: true,
+    };
+    const nextDrawings = [...state.drawings, entry];
+    setState((s) => ({ ...s, drawings: nextDrawings }));
+    setStep(4 + seq); // the new page becomes the wizard's last step
+    if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
+    // Persist the NEW array explicitly — the plain saveAll would send the
+    // render-time closure snapshot without the appended drawing.
+    await saveAll(false, { ...state, drawings: nextDrawings });
+    toast.success(`Drawing ${seq} page added`);
+  }
+
+  /** Excluding a drawing keeps its data and file; the drawing's wizard page
+      disappears and auto-named headings that follow are renumbered (custom
+      headings are never touched). */
+  function removeDrawing(id: string) {
+    setState((s) => ({
+      ...s,
+      drawings: renumberRlaDrawings(
+        s.drawings.map((d) => (d.id === id ? { ...d, enabled: false } : d)),
+      ),
+    }));
+  }
+
+  function restoreDrawing(id: string) {
+    setState((s) => ({
+      ...s,
+      drawings: renumberRlaDrawings(
+        s.drawings.map((d) => (d.id === id ? { ...d, enabled: true } : d)),
+      ),
+    }));
+  }
+
+  async function uploadDrawingImage(id: string, file: File) {
+    if (!report) return;
+    const drawing = state.drawings.find((d) => d.id === id);
+    if (!drawing) return;
+    setDrawingBusy(id);
+    setError("");
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("kind", "drawing");
+      // Replace semantics: the previous stored file is deleted server-side.
+      if (drawing.imagePath) form.append("replacePath", drawing.imagePath);
+      const res = await apiFetch<{ ok: boolean; path: string }>(
+        `/api/rla/${report.id}/upload`,
+        { method: "POST", body: form },
+      );
+      updateDrawing(id, { imagePath: res.path });
+      setImgBust((b) => b + 1);
+      toast.success("Drawing uploaded");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Drawing upload failed.");
+    } finally {
+      setDrawingBusy(null);
+    }
+  }
+
+  async function clearDrawingImage(id: string) {
+    if (!report) return;
+    const drawing = state.drawings.find((d) => d.id === id);
+    if (!drawing) return;
+    setDrawingBusy(id);
+    try {
+      if (drawing.imagePath) {
+        await apiFetch(
+          `/api/rla/${report.id}/upload?kind=drawing&path=${encodeURIComponent(drawing.imagePath)}`,
+          { method: "DELETE" },
+        );
+      }
+      updateDrawing(id, { imagePath: null });
+      toast.success("Drawing removed");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove the drawing.");
+    } finally {
+      setDrawingBusy(null);
+    }
+  }
+
+  // ── Table of Contents estimate (editor preview of PDF page 2) ──
+  // The exported PDF computes EXACT page numbers with a two-pass layout;
+  // this client-side estimate mirrors the same rules (fresh page for the
+  // calculation section, one page per drawing) so the editor preview stays
+  // in sync for realistic content. Sections without content stay hidden,
+  // exactly like the PDF.
+  function estimateToc(): Array<{ title: string; page: number }> {
+    const LINES_PER_PAGE = 44; // ≈ printable height / (12pt × 1.28)
+    const charsPerLine = 90;
+    const estLines = (value: string): number => {
+      const segs = parseRich(value);
+      const text = segs ? segs.map((s) => s.t).join("") : value;
+      if (!text.trim()) return 0;
+      return text.split("\n").reduce((acc, line) => acc + Math.max(1, Math.ceil(line.length / charsPerLine)), 0);
+    };
+    const entries: Array<{ title: string; page: number }> = [];
+    let pageNo = 2; // last reserved page (Table of Contents)
+    let used = Number.POSITIVE_INFINITY; // forces the first section onto page 3
+    const place = (lines: number): number => {
+      if (used + lines > LINES_PER_PAGE) {
+        pageNo += 1;
+        used = 0;
+      }
+      used += lines;
+      return pageNo;
+    };
+    const hasText = (v: string) => richPlainOf(v).trim() !== "";
+    if (state.result.enabled && hasText(state.result.value)) {
+      entries.push({ title: RLA_SECTION_TITLES.result, page: place(estLines(state.result.value) + 2) });
+    }
+    if (state.observationSummary.enabled && hasText(state.observationSummary.value)) {
+      entries.push({ title: RLA_SECTION_TITLES.observationSummary, page: place(estLines(state.observationSummary.value) + 2) });
+    }
+    if (state.remanentLifeSummary.enabled) {
+      entries.push({ title: RLA_SECTION_TITLES.remanentLifeSummary, page: place(3) });
+    }
+    const calcAny =
+      state.remanentLifeCalculation.enabled ||
+      RLA_CALC_KEYS.some((k) => state.remanentLifeCalculation.subs[k].enabled);
+    if (calcAny) {
+      // Always its own fresh page (page 4), same rule as the PDF.
+      pageNo += 1;
+      used = 20;
+      entries.push({ title: RLA_SECTION_TITLES.remanentLifeCalculation, page: pageNo });
+    }
+    for (const d of state.drawings) {
+      if (d.enabled && d.imagePath) {
+        pageNo += 1; // one page per drawing — mandatory
+        entries.push({ title: d.heading.trim() || "Drawing", page: pageNo });
+      }
+    }
+    return entries;
+  }
+
+  async function exportPdf() {
+    if (!report) return;
+    try {
+      const res = await apiFetch<Blob>(`/api/rla/${report.id}/pdf`);
+      const url = URL.createObjectURL(res);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${report.reportNumber.replace(/[^a-zA-Z0-9._-]+/g, "_")}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "PDF export failed.");
+    }
+  }
+
+  // ── STEP 1: create ──
+  if (!report) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <Button variant="ghost" size="sm" onClick={() => { setView(selectedRlaReportId ? "rla-report-detail" : "pipeline-reports"); }}>
+            <ArrowLeft className="mr-2 h-4 w-4" /> Back
+          </Button>
+          <h1 className="mt-2 text-2xl font-bold tracking-tight">New RLA Report — First Page</h1>
+          <p className="text-sm text-muted-foreground">
+            Remaining Life Assessment (fifth module). The report number cannot be changed later
+            without editing the report.
+          </p>
+        </div>
+        {error && <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
+        <Card>
+          <CardHeader><CardTitle>Report identification</CardTitle></CardHeader>
+          <CardContent className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label>Client *</Label>
+              <Select value={newClientId} onValueChange={setNewClientId}>
+                <SelectTrigger><SelectValue placeholder="Select client" /></SelectTrigger>
+                <SelectContent>
+                  {clients.map((c) => (
+                    <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label>Report Number *</Label>
+              <Input value={newReportNumber} onChange={(e) => setNewReportNumber(e.target.value)}
+                placeholder="e.g. ATL/RLA/2026/001" />
+            </div>
+            <div className="space-y-1.5">
+              <Label>Location / Plant / Unit *</Label>
+              <Input value={newLocation} onChange={(e) => setNewLocation(e.target.value)}
+                placeholder="e.g. Chennai Plant — Unit 2" />
+            </div>
+            <div className="space-y-1.5">
+              <Label>Inspector Name</Label>
+              <Input value={newInspectorName} onChange={(e) => setNewInspectorName(e.target.value)}
+                placeholder="Defaults to your account name" />
+            </div>
+            <div className="md:col-span-2 flex justify-end">
+              <Button onClick={createReport} disabled={creating}>
+                {creating ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                Create &amp; Open Editor
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  const editable = ["Draft", "Returned for Revision", "Changes Pending Review"].includes(report.status) || false;
+
+  // ── Wizard pages — the PDF follows this exact structure ──
+  // 1 Cover · 2 Table of Contents · 3 Result & Summary · 4 Remanent Life
+  // Calculation · 5+ one page per drawing (one drawing per page). Excluded
+  // drawings do not occupy a wizard page (their data stays restorable) —
+  // the same way they never reach the PDF or the TOC.
+  const enabledDrawings = state.drawings.filter((d) => d.enabled);
+  const wizardPages = [
+    ...RLA_WIZARD_FIXED_PAGES,
+    ...enabledDrawings.map((d, i) => ({ num: 5 + i, label: d.heading.trim() || `Drawing ${i + 1}` })),
+  ];
+  const lastStep = wizardPages.length;
+  // A removed drawing shrinks the page list — clamp the visible step so the
+  // wizard never shows an empty page (step state itself is kept, so
+  // restoring the drawing brings the user right back to it).
+  const currentStep = Math.min(step, lastStep);
+
+  // Sections currently excluded (enabled=false) — shown in the restore
+  // panel. Removing a section never touches its saved data, so restoring
+  // brings back exactly what was typed.
+  const removedSections: Array<{ key: string; label: string; restore: () => void }> = [];
+  if (!state.result.enabled) {
+    removedSections.push({
+      key: "result",
+      label: RLA_SECTION_TITLES.result,
+      restore: () => setState((s) => ({ ...s, result: { ...s.result, enabled: true } })),
+    });
+  }
+  if (!state.observationSummary.enabled) {
+    removedSections.push({
+      key: "observationSummary",
+      label: RLA_SECTION_TITLES.observationSummary,
+      restore: () => setState((s) => ({ ...s, observationSummary: { ...s.observationSummary, enabled: true } })),
+    });
+  }
+  if (!state.remanentLifeSummary.enabled) {
+    removedSections.push({
+      key: "remanentLifeSummary",
+      label: RLA_SECTION_TITLES.remanentLifeSummary,
+      restore: () => setState((s) => ({ ...s, remanentLifeSummary: { enabled: true } })),
+    });
+  }
+  if (!state.remanentLifeCalculation.enabled) {
+    removedSections.push({
+      key: "remanentLifeCalculation",
+      label: RLA_SECTION_TITLES.remanentLifeCalculation,
+      restore: () => setState((s) => ({ ...s, remanentLifeCalculation: { ...s.remanentLifeCalculation, enabled: true } })),
+    });
+  }
+  for (const key of RLA_CALC_KEYS) {
+    if (!state.remanentLifeCalculation.subs[key].enabled) {
+      removedSections.push({
+        key,
+        label: RLA_CALC_LABELS[key],
+        restore: () =>
+          setState((s) => ({
+            ...s,
+            remanentLifeCalculation: {
+              ...s.remanentLifeCalculation,
+              subs: { ...s.remanentLifeCalculation.subs, [key]: { enabled: true } },
+            },
+          })),
+      });
+    }
+  }
+  for (const d of state.drawings) {
+    if (!d.enabled) {
+      removedSections.push({
+        key: d.id,
+        label: d.heading.trim() || "Drawing",
+        restore: () => restoreDrawing(d.id),
+      });
+    }
+  }
+
+  // ── EDITOR ──
+  return (
+    <div className="space-y-6">
+      <div>
+        <Button variant="ghost" size="sm" onClick={() => openRlaReport(report.id)}>
+          <ArrowLeft className="mr-2 h-4 w-4" /> Back to preview
+        </Button>
+        <div className="mt-2 flex flex-wrap items-center gap-3">
+          <h1 className="text-2xl font-bold tracking-tight">RLA First Page — {report.reportNumber}</h1>
+          <Badge variant="outline" className="border-rose-400 text-rose-700 text-[10px]">RLA</Badge>
+          <Badge variant="outline" className="text-[10px]">{report.status}</Badge>
+        </div>
+        <p className="text-sm text-muted-foreground">
+          Client: <span className="font-medium text-foreground">{report.client?.name ?? "—"}</span>
+          {" · "}Location: <span className="font-medium text-foreground">{report.location || "—"}</span>
+        </p>
+      </div>
+
+      {error && <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
+
+      {/* ─── Page indicator — circular numbered steps, same visual style and
+          interaction as the Piping / Vessel / Tank report workflows:
+          amber = current page, emerald ✓ = completed, grey = upcoming. ─── */}
+      <div className="flex items-center gap-2 rounded-md border bg-muted/30 p-3 flex-wrap">
+        {wizardPages.map((s) => {
+          const isActive = currentStep === s.num;
+          const isDone = currentStep > s.num;
+          return (
+            <div key={s.num} className="flex items-center gap-2">
+              <div
+                className={`flex h-8 w-8 items-center justify-center rounded-full text-sm font-bold ${
+                  isActive ? "bg-amber-600 text-white" : isDone ? "bg-emerald-600 text-white" : "bg-zinc-200 text-zinc-500"
+                }`}
+              >
+                {isDone ? "✓" : s.num}
+              </div>
+              <span className={`text-sm font-medium ${isActive ? "text-amber-700" : "text-muted-foreground"}`}>
+                {s.label}
+              </span>
+              {s.num < lastStep && <span className="text-zinc-300">→</span>}
+            </div>
+          );
+        })}
+        <span className="ml-auto text-xs text-muted-foreground">
+          Page {currentStep} of {lastStep} — {wizardPages[currentStep - 1]?.label ?? ""}
+        </span>
+      </div>
+
+      {/* ═══ PAGE 1 — COVER ═══ */}
+      {currentStep === 1 && (
+      <>
+      {/* ── Main image ── */}
+      <Card>
+        <CardHeader className="!flex flex-row items-center justify-between gap-2">
+          <CardTitle>Main Image (first page)</CardTitle>
+          <div className="flex items-center gap-2">
+            <input ref={mainFileRef} type="file" accept="image/*" className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void uploadImage("main", f);
+                e.target.value = "";
+              }} />
+            <Button size="sm" variant="outline" disabled={!editable || uploading === "main"}
+              onClick={() => mainFileRef.current?.click()}>
+              {uploading === "main" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                : state.mainImagePath ? <RefreshCcw className="mr-2 h-4 w-4" /> : <ImagePlus className="mr-2 h-4 w-4" />}
+              {state.mainImagePath ? "Replace Image" : "Upload Image"}
+            </Button>
+            {state.mainImagePath && (
+              <Button size="sm" variant="outline" className="text-red-600 hover:text-red-700"
+                disabled={!editable || uploading === "main"} onClick={() => void removeImage("main")}>
+                <Trash2 className="mr-2 h-4 w-4" /> Remove
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="flex items-center justify-center rounded-md border border-zinc-300 bg-zinc-50 p-3"
+            style={{ minHeight: 300 }}>
+            {state.mainImagePath ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={`/api/rla/${report.id}/upload?kind=main&v=${imgBust}`}
+                alt="RLA main image preview"
+                className="max-h-[520px] max-w-full object-contain"
+              />
+            ) : (
+              <div className="py-16 text-center text-sm text-muted-foreground">
+                No image uploaded yet. Click <strong>Upload Image</strong> to choose one from your
+                desktop — it is shown here immediately and placed on the first page of the PDF.
+              </div>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* ── Sign-off ── */}
+      <Card>
+        <CardHeader><CardTitle>Sign-Off</CardTitle></CardHeader>
+        <CardContent className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          {SIGNATORY_KEYS.map((key) => {
+            const sign = state[key];
+            const kind = SIGNATORY_KINDS[key];
+            return (
+              <div key={key} className="rounded-md border p-3">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="text-sm font-semibold">{SIGNATORY_LABELS[key]}</span>
+                  {sign.signaturePath && (
+                    <Button size="sm" variant="ghost" className="h-6 px-1.5 text-[10px] text-red-600 hover:text-red-700"
+                      disabled={!editable || uploading === kind} onClick={() => void removeImage(kind)}>
+                      <X className="mr-1 h-3 w-3" /> Clear signature
+                    </Button>
+                  )}
+                </div>
+                <div className="space-y-2.5">
+                  <div className="space-y-1">
+                    <Label className="text-xs">Name</Label>
+                    <Input value={sign.name} disabled={!editable}
+                      onChange={(e) => patchSignatory(key, { name: e.target.value })} />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Designation</Label>
+                    <Input value={sign.designation} disabled={!editable}
+                      onChange={(e) => patchSignatory(key, { designation: e.target.value })} />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Date</Label>
+                    <Input type="date" value={sign.date} disabled={!editable}
+                      onChange={(e) => patchSignatory(key, { date: e.target.value })} />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Signature (upload)</Label>
+                    <div className="flex items-center gap-2">
+                      <input ref={(el) => { sigFileRefs.current[key] = el; }} type="file" accept="image/*"
+                        className="hidden" onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void uploadImage(kind, f);
+                          e.target.value = "";
+                        }} />
+                      <Button size="sm" variant="outline" className="h-8 text-xs"
+                        disabled={!editable || uploading === kind}
+                        onClick={() => sigFileRefs.current[key]?.click()}>
+                        {uploading === kind ? <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                          : <Upload className="mr-1 h-3 w-3" />}
+                        {sign.signaturePath ? "Replace" : "Upload"}
+                      </Button>
+                      {sign.signaturePath && (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={`/api/rla/${report.id}/upload?kind=${kind}&v=${imgBust}`}
+                          alt="signature preview" className="h-8 max-w-[120px] object-contain" />
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </CardContent>
+      </Card>
+      </>
+      )}
+
+      {/* ═══ PAGE 2 — TABLE OF CONTENTS (generated automatically) ═══ */}
+      {currentStep === 2 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Table of Contents</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="rounded-md border bg-white px-6 py-5">
+              <p className="text-center text-base font-bold tracking-wide">TABLE OF CONTENTS</p>
+              <div className="mb-3 mt-2 border-t border-zinc-400" />
+              {estimateToc().length === 0 ? (
+                <p className="py-4 text-center text-sm text-muted-foreground">
+                  No sections are included in the report yet — the list builds automatically from
+                  the pages you fill in.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {estimateToc().map((e, i) => (
+                    <div key={`${e.title}-${i}`} className="flex items-baseline gap-2 text-sm">
+                      <span className="font-semibold">{i + 1}. {e.title}</span>
+                      <span className="flex-1 border-b border-dotted border-zinc-300" aria-hidden />
+                      <span className="tabular-nums text-zinc-700">{e.page}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Generated automatically from the sections currently included in the report — removed
+              sections and drawings disappear from this list and renumbering updates instantly.
+              Page numbers are finalized exactly in the exported PDF (section names on the left,
+              page numbers on the right). This page is not manually typed.
+            </p>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* ═══ PAGE 3 — RESULT / OBSERVATION AND SUMMARY / REMANENT LIFE SUMMARY ═══ */}
+      {currentStep === 3 && (
+      <>
+      {/* Result — large rich-text area with the shared formatting toolbar */}
+      {state.result.enabled ? (
+        <Card>
+          <CardHeader className="!flex flex-row items-center justify-between gap-2">
+            <CardTitle>{RLA_SECTION_TITLES.result}</CardTitle>
+            <RemoveSectionButton
+              label={RLA_SECTION_TITLES.result}
+              onClick={() => setState((s) => ({ ...s, result: { ...s.result, enabled: false } }))}
+            />
+          </CardHeader>
+          <CardContent>
+            {editable ? (
+              <RichTextArea
+                value={state.result.value}
+                onChange={(v) => setState((s) => ({ ...s, result: { ...s.result, value: v } }))}
+                rows={10}
+                defaultJustify
+                placeholder="Type the result here — select text to open the formatting toolbar (bold, italic, underline, text colour, highlight, justify, undo/redo)"
+              />
+            ) : (
+              <div className="min-h-[120px] whitespace-pre-wrap rounded-md border bg-zinc-50 px-3 py-2 text-sm">
+                <RichTextDisplay value={state.result.value} defaultJustify />
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {/* Observation and Summary — same rich-text behaviour as Result */}
+      {state.observationSummary.enabled ? (
+        <Card>
+          <CardHeader className="!flex flex-row items-center justify-between gap-2">
+            <CardTitle>{RLA_SECTION_TITLES.observationSummary}</CardTitle>
+            <RemoveSectionButton
+              label={RLA_SECTION_TITLES.observationSummary}
+              onClick={() => setState((s) => ({ ...s, observationSummary: { ...s.observationSummary, enabled: false } }))}
+            />
+          </CardHeader>
+          <CardContent>
+            {editable ? (
+              <RichTextArea
+                value={state.observationSummary.value}
+                onChange={(v) => setState((s) => ({ ...s, observationSummary: { ...s.observationSummary, value: v } }))}
+                rows={10}
+                defaultJustify
+                placeholder="Type the observations and summary here — same formatting toolbar as the other reports"
+              />
+            ) : (
+              <div className="min-h-[120px] whitespace-pre-wrap rounded-md border bg-zinc-50 px-3 py-2 text-sm">
+                <RichTextDisplay value={state.observationSummary.value} defaultJustify />
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {/* Remanent Life Summary — heading with a reserved table area (the
+          columns/content arrive in a later stage); removable like every
+          other RLA section */}
+      {state.remanentLifeSummary.enabled ? (
+        <Card>
+          <CardHeader className="!flex flex-row items-center justify-between gap-2">
+            <CardTitle>{RLA_SECTION_TITLES.remanentLifeSummary}</CardTitle>
+            <RemoveSectionButton
+              label={RLA_SECTION_TITLES.remanentLifeSummary}
+              onClick={() => setState((s) => ({ ...s, remanentLifeSummary: { enabled: false } }))}
+            />
+          </CardHeader>
+          <CardContent>
+            <div className="flex min-h-[120px] items-center justify-center rounded-md border-2 border-dashed border-zinc-300 bg-zinc-50 px-4 py-6 text-center">
+              <p className="text-xs text-muted-foreground">
+                Table area reserved under this heading — columns and content will be added in a
+                future stage of the RLA module (no placeholder data is shown).
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
+      </>
+      )}
+
+      {/* ═══ PAGE 4 — REMANENT LIFE CALCULATION ═══ */}
+      {currentStep === 4 && (state.remanentLifeCalculation.enabled || RLA_CALC_KEYS.some((k) => state.remanentLifeCalculation.subs[k].enabled)) ? (
+        <Card>
+          <CardHeader className="!flex flex-row items-center justify-between gap-2">
+            <CardTitle>{RLA_SECTION_TITLES.remanentLifeCalculation}</CardTitle>
+            <RemoveSectionButton
+              label={RLA_SECTION_TITLES.remanentLifeCalculation}
+              onClick={() => setState((s) => ({ ...s, remanentLifeCalculation: { ...s.remanentLifeCalculation, enabled: false } }))}
+            />
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {RLA_CALC_KEYS.map((key) =>
+              state.remanentLifeCalculation.subs[key].enabled ? (
+                <div key={key} className="flex items-center justify-between rounded-md border px-3 py-2">
+                  <span className="text-sm font-semibold">{RLA_CALC_LABELS[key]}</span>
+                  <RemoveSectionButton
+                    label={RLA_CALC_LABELS[key]}
+                    onClick={() =>
+                      setState((s) => ({
+                        ...s,
+                        remanentLifeCalculation: {
+                          ...s.remanentLifeCalculation,
+                          subs: { ...s.remanentLifeCalculation.subs, [key]: { enabled: false } },
+                        },
+                      }))
+                    }
+                  />
+                </div>
+              ) : null,
+            )}
+            <p className="text-xs text-muted-foreground">
+              Headings only — no tables or values until the calculation sections are approved for development.
+            </p>
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {/* ═══ PAGES 5+ — DRAWING ATTACHMENTS (one drawing per page) ═══ */}
+      {currentStep >= 5 && (() => {
+        const idx = currentStep - 5;
+        const drawing = enabledDrawings[idx];
+        if (!drawing) return null;
+        return (
+          <Card>
+            <CardHeader className="!flex flex-row items-center justify-between gap-2">
+              <CardTitle>Page {step} — {drawing.heading.trim() || `Drawing ${idx + 1}`}</CardTitle>
+              <RemoveSectionButton
+                label={drawing.heading.trim() || `Drawing ${idx + 1}`}
+                onClick={() => removeDrawing(drawing.id)}
+              />
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {drawing.enabled === false ? (
+                <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                  This drawing is excluded from the report — it will not appear in the PDF or the
+                  Table of Contents. Restore it from the Removed sections panel below.
+                </p>
+              ) : null}
+              <div className="space-y-1.5">
+                <Label className="text-xs">Drawing heading (shown above the drawing)</Label>
+                <Input
+                  value={drawing.heading}
+                  disabled={!editable}
+                  placeholder="Drawing 1 — auto-numbered, editable"
+                  onChange={(e) => updateDrawing(drawing.id, { heading: e.target.value })}
+                />
+              </div>
+              {drawing.imagePath ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-center rounded-md border border-zinc-300 bg-zinc-50 p-3" style={{ minHeight: 260 }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={`/api/rla/${report.id}/upload?kind=drawing&path=${encodeURIComponent(drawing.imagePath)}&v=${imgBust}`}
+                      alt={drawing.heading}
+                      className="max-h-[480px] max-w-full object-contain"
+                    />
+                  </div>
+                  {drawingBusy === drawing.id && (
+                    <p className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> Uploading…
+                    </p>
+                  )}
+                  <div className="flex justify-center gap-2">
+                    <label className="cursor-pointer">
+                      <input type="file" accept="image/*" className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void uploadDrawingImage(drawing.id, f);
+                          e.target.value = "";
+                        }} />
+                      <Button size="sm" variant="outline" disabled={!editable || drawingBusy === drawing.id} asChild>
+                        <span>
+                          <RefreshCcw className="mr-2 h-4 w-4" /> Replace Drawing
+                        </span>
+                      </Button>
+                    </label>
+                    <Button size="sm" variant="outline" className="text-red-600 hover:text-red-700"
+                      disabled={!editable || drawingBusy === drawing.id}
+                      onClick={() => void clearDrawingImage(drawing.id)}>
+                      <Trash2 className="mr-2 h-4 w-4" /> Remove Drawing
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className="border-2 border-dashed border-zinc-300 rounded-md p-8 text-center cursor-pointer hover:border-amber-400 transition-colors"
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const f = e.dataTransfer.files?.[0];
+                    if (f && editable) void uploadDrawingImage(drawing.id, f);
+                  }}
+                  onClick={() => {
+                    if (!editable) return;
+                    const input = document.createElement("input");
+                    input.type = "file";
+                    input.accept = "image/*";
+                    input.onchange = (e) => {
+                      const t = e.target as HTMLInputElement;
+                      const f = t.files?.[0];
+                      if (f) void uploadDrawingImage(drawing.id, f);
+                    };
+                    input.click();
+                  }}
+                >
+                  <PenTool className="mx-auto h-8 w-8 text-muted-foreground mb-2" />
+                  <p className="text-sm text-muted-foreground">
+                    Drag and drop the drawing here, or click to select it from your desktop
+                  </p>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    One drawing per page · original aspect ratio preserved · up to 20 MB
+                  </p>
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <Label className="text-xs">Caption (shown directly below the drawing)</Label>
+                <Input
+                  value={drawing.caption}
+                  disabled={!editable}
+                  placeholder="e.g. Shell course arrangement with marked CML locations"
+                  onChange={(e) => updateDrawing(drawing.id, { caption: e.target.value })}
+                />
+              </div>
+              {editable && (
+                <div className="flex justify-end">
+                  <Button size="sm" variant="outline" onClick={() => void addDrawing()}>
+                    <Plus className="mr-1.5 h-4 w-4" /> Add Drawing
+                  </Button>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        );
+      })()}
+
+      {/* ── Removed sections (restore) ── */}
+      {removedSections.length > 0 ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-sm">Removed sections</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-wrap gap-2">
+            {removedSections.map((r) => (
+              <Button key={r.key} variant="outline" size="sm" className="h-8 text-xs" onClick={r.restore}>
+                <Plus className="mr-1.5 h-3.5 w-3.5" />
+                Restore &ldquo;{r.label}&rdquo;
+              </Button>
+            ))}
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {/* ── Wizard navigation — Previous / Save & Next on every page ── */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-4">
+        {step > 1 ? (
+          <Button variant="ghost" onClick={goPrevious} disabled={saving}>
+            <ArrowLeft className="mr-2 h-4 w-4" /> Previous
+          </Button>
+        ) : (
+          <span />
+        )}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button variant="outline" onClick={exportPdf}>
+            <Download className="mr-2 h-4 w-4" /> Export PDF
+          </Button>
+          <Button variant="outline" onClick={() => openRlaReport(report.id)}>
+            Open Preview
+          </Button>
+          <Button onClick={() => void saveAll(false)} disabled={saving || !editable}>
+            {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+            Save
+          </Button>
+          <Button onClick={() => void proceedToNext()} disabled={saving || !editable || step >= lastStep}>
+            {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+            Save &amp; Next <ArrowRight className="ml-2 h-4 w-4" />
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
